@@ -1,0 +1,19 @@
+[
+  {
+    "name": "红果短剧广告拦截",
+    "upstream": "https://raw.githubusercontent.com/Tartarus2014/Loon-Script/refs/heads/master/Plugin/Block/hgdj.lpx",
+    "output": "红果短剧广告拦截.pmod",
+    "args": [
+      "--strict",
+      "--ignore-system"
+    ]
+  },
+  {
+    "name": "YouTube增强",
+    "upstream": "https://raw.githubusercontent.com/IBL3ND/module/refs/heads/main/Egern-YouTube.yaml",
+    "output": "YouTube增强.pmod",
+    "args": [
+      "--strict"
+    ]
+  }
+]

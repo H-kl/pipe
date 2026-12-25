@@ -308,6 +308,7 @@ class ScriptSource:
         self.fetch_error = None
         self.local_path = None
         self.dialects = set()
+        self.style = None  # 'egern' (default export) | 'compat' ($done style)
 
 
 class HandlerReg:
@@ -334,6 +335,9 @@ class HandlerReg:
         self.where = kw.get("where", "")
         self.original = kw.get("original", "")
         self.timeout_template = kw.get("timeout_template")
+        # Egern env _compat.$argument template / other _compat.$ globals.
+        self.compat_argument = kw.get("compat_argument")
+        self.compat_globals = kw.get("compat_globals") or {}
 
 
 class Module:
@@ -1737,7 +1741,8 @@ def add_http_handler(mod, name, type_, pattern, script, where, original,
                      timeout=None, read=None, body_none=False,
                      max_bytes=None, argument=None, env=None, enable=None,
                      enable_value=None, dialect="surge", method=None,
-                     status=None):
+                     status=None, compat_argument=None,
+                     compat_globals=None):
     globs, exact = regex_to_url_globs(pattern) if pattern else (["*://*/*"], False)
     guard = None if exact else pattern
     if pattern and globs == ["*://*/*"]:
@@ -1752,7 +1757,9 @@ def add_http_handler(mod, name, type_, pattern, script, where, original,
                      max_bytes=max_bytes, argument=argument, env=env,
                      enable=enable, enable_value=enable_value,
                      dialect=dialect, where=where, original=original,
-                     method=method, status=status)
+                     method=method, status=status,
+                     compat_argument=compat_argument,
+                     compat_globals=compat_globals)
     mod.handlers.append(reg)
     mod.report.count("handlers")
     return reg
@@ -2127,7 +2134,7 @@ const __pipe_run = (script, pipe, given, dialect) =>
     }
   });
 const __pipe_exchange = async (script, pipe, given, dialect) => {
-  const { request, response, read, argument, storageKey } = given;
+  const { request, response, read, argument, storageKey, extra } = given;
   const message = response ?? request;
   let body;
   if (read) {
@@ -2146,7 +2153,8 @@ const __pipe_exchange = async (script, pipe, given, dialect) => {
   let result;
   try {
     result = await __pipe_run(script, pipe,
-      { $request, $response, $argument: argument, __storageKey: storageKey },
+      { $request, $response, $argument: argument, __storageKey: storageKey,
+        ...(extra ?? {}) },
       dialect);
   } catch (error) {
     console.log("script error, traffic unchanged:", String(error));
@@ -2374,8 +2382,8 @@ def emit_pmod(mod, version, source_desc):
     out.append("")
 
     has_handlers = bool(mod.handlers)
-    needs_shim = any(h.dialect in ("surge", "loon") for h in mod.handlers)
-    needs_egern = any(h.dialect == "egern" for h in mod.handlers)
+    needs_shim = any(_reg_style(h) == "compat" for h in mod.handlers)
+    needs_egern = any(_reg_style(h) == "egern" for h in mod.handlers)
     if has_handlers:
         if needs_shim or needs_egern:
             out.append(SHIM_JS)
@@ -2474,7 +2482,8 @@ def _emit_script_fn(mod, script):
     lines = header + [f"function {fn}() {{"]
     if has_default_export:
         lines.append("  let __egern_default;")
-    elif getattr(script, "dialects", set()) & {"surge", "loon"}:
+    elif getattr(script, "style", None) == "compat" or \
+            getattr(script, "dialects", set()) & {"surge", "loon"}:
         # Bind the compatibility globals as locals (the shim sets them on
         # globalThis before calling): keeps bare $done/$request working
         # and lets tsc check the file.
@@ -2645,6 +2654,81 @@ def _argument_js(mod, reg):
     return mod.template_js(reg.argument, scope="pipe",
                            where=reg.where).code
 
+def _reg_style(reg):
+    """'egern' for ctx-style scripts, 'compat' for $done-style ones.
+
+    Decided from the fetched script body when available; otherwise the
+    module dialect decides (Surge/Loon are always compat)."""
+    style = getattr(reg.script, "style", None) if reg.script else None
+    if style:
+        return style
+    return "egern" if reg.dialect == "egern" else "compat"
+
+
+def _compat_template_js(mod, template, where=""):
+    """JS expression building the $argument string from an Egern
+    _compat.$argument template.
+
+    Placeholders are substituted with Pipe setting values, serialized
+    for the context they sit in: a bare {{{switch}}} in a JSON template
+    becomes true/false, a quoted "{{{text}}}" becomes the JSON-escaped
+    text (quotes/backslashes in the value cannot break the JSON), and
+    placeholders in a plain-text template are substituted raw.
+    """
+    text = str(template)
+    parts = template_parts(text, "triple")
+    if all(k == "lit" for k, _ in parts):
+        return js_str(text)
+    jsonish = text.lstrip()[:1] in ("{", "[")
+    exprs = []
+    for i, (kind, val) in enumerate(parts):
+        if kind == "lit":
+            if val:
+                exprs.append(js_str(val))
+            continue
+        setting = mod.settings.ensure(val, where)
+        ref = f"pipe.settings.{setting.key}"
+        prev = parts[i - 1][1] if i and parts[i - 1][0] == "lit" else ""
+        nxt = parts[i + 1][1] if i + 1 < len(parts) \
+            and parts[i + 1][0] == "lit" else ""
+        quoted = prev.endswith('"') and nxt.startswith('"')
+        if quoted:
+            exprs.append(f"JSON.stringify(String({ref} ?? \"\"))"
+                         ".slice(1, -1)")
+        elif jsonish and setting.type in ("text", "choice", "secret",
+                                          "policy"):
+            exprs.append(f"JSON.stringify(String({ref} ?? \"\"))")
+        else:
+            exprs.append(f"String({ref})")
+    return " + ".join(exprs) if exprs else '""'
+
+
+def _compat_globals_js(mod, reg):
+    """JS object literal of extra $globals from _compat.* env entries,
+    plus the remaining env as __egern_env."""
+    entries = {}
+    for name, value in (reg.compat_globals or {}).items():
+        if isinstance(value, str) and mod.targs(value):
+            entries[name] = RawJS(_compat_template_js(mod, value, reg.where))
+        else:
+            entries[name] = _value_js(mod, value, "pipe", reg.where)
+    if reg.env:
+        entries["__egern_env"] = _value_js(mod, reg.env, "pipe", reg.where)
+    return js_value(entries, 4) if entries else "undefined"
+
+
+def _compat_argument_js(mod, reg):
+    if reg.compat_argument is not None:
+        return _compat_template_js(mod, reg.compat_argument, reg.where)
+    if reg.env:
+        # No _compat.$argument: hand the env object to the script as
+        # $argument (Surge arguments may be objects).
+        return js_value(_value_js(mod, reg.env, "pipe", reg.where), 4)
+    if reg.argument is not None:
+        return _argument_js(mod, reg)
+    return "undefined"
+
+
 def _emit_handler_entry(mod, reg):
     fn = f"__script_{reg.script.id}" if reg.script else None
     key = reg.name if re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", reg.name) \
@@ -2663,19 +2747,26 @@ def _emit_handler_entry(mod, reg):
             lines.append(f"        if (!new RegExp({guard}, {flags})"
                          ".test(request.url)) return;")
         read = js_str(reg.read) if reg.read else "undefined"
-        if reg.dialect == "egern":
+        if _reg_style(reg) == "egern":
             lines.append(
                 f"        return __egern_exchange({fn}(), pipe, "
                 f"{{ request, response: "
                 f"{'response' if reg.type == 'response' else 'undefined'}, "
                 f"read: {read}, env: {argument}, argument: {argument} }});")
         else:
+            compat_arg = _compat_argument_js(mod, reg) \
+                if reg.dialect == "egern" else argument
+            extra = _compat_globals_js(mod, reg) \
+                if reg.dialect == "egern" else "undefined"
+            dialect = reg.dialect if reg.dialect in ("surge", "loon") \
+                else "surge"
             lines.append(
                 f"        return __pipe_exchange({fn}, pipe, "
                 f"{{ request, response: "
                 f"{'response' if reg.type == 'response' else 'undefined'}, "
-                f"read: {read}, argument: {argument}, "
-                f"storageKey: {storage_key} }}, {js_str(reg.dialect)});")
+                f"read: {read}, argument: {compat_arg}, "
+                f"storageKey: {storage_key}, extra: {extra} }}, "
+                f"{js_str(dialect)});")
         lines.append("      },")
     elif reg.type in ("cron", "event", "run", "rule", "dns"):
         if reg.type == "cron":
@@ -2707,7 +2798,7 @@ def _emit_handler_entry(mod, reg):
                 f"{{ $argument: {argument}, $domain: query.name, " \
                 f"__storageKey: {storage_key} }}"
         lines.append(f"      async {reg.type}({params}) {{")
-        if reg.dialect == "egern":
+        if _reg_style(reg) == "egern":
             lines.append(
                 f"        const __fn = {fn}();")
             lines.append(
@@ -2718,9 +2809,19 @@ def _emit_handler_entry(mod, reg):
             if reg.type == "run":
                 lines.append("        return __result;")
         else:
+            if reg.dialect == "egern":
+                given = given.replace(
+                    f"$argument: {argument}",
+                    f"$argument: {_compat_argument_js(mod, reg)}", 1)
+                extra = _compat_globals_js(mod, reg)
+                if extra != "undefined":
+                    given = given[:-2] + f", ...{extra} }}" \
+                        if given.endswith(" }") else given
+            dialect = reg.dialect if reg.dialect in ("surge", "loon") \
+                else "surge"
             lines.append(
                 f"        const __result = await __pipe_run({fn}, pipe, "
-                f"{given}, {js_str(reg.dialect)});")
+                f"{given}, {js_str(dialect)});")
             if reg.type == "run":
                 lines.append(
                     "        if (__result && typeof __result === \"object\") {")
@@ -4246,8 +4347,19 @@ EGERN_RULE_TYPES = {
 }
 
 
+PIPE_PROTOCOLS = {"TCP", "UDP", "ICMP", "HTTP", "HTTPS", "TLS", "QUIC",
+                  "STUN", "DOH", "DOH3", "DOQ", "DOT", "DNS", "UDP-DNS",
+                  "MTPROTO"}
+
+
 def _egern_condition_text(mod, item, where, original):
-    """One logical-rule condition -> 'TYPE,value' text or None."""
+    """One logical-rule condition -> 'TYPE,value' text or None.
+
+    Egern writes conditions as {kind: {match: ..., policy: ...}} and
+    logical groups as {and: {match: [cond, ...], policy: ...}} (older
+    files use {and: {rules: [...]}} or a bare list). Nested and/or/not
+    and condition flags (no_resolve etc.) are preserved.
+    """
     if isinstance(item, str):
         fields = split_rule_fields(item)
         return ",".join(fields[:2]) if len(fields) >= 2 else None
@@ -4256,9 +4368,19 @@ def _egern_condition_text(mod, item, where, original):
     (kind, spec), = item.items()
     kind = str(kind).lower()
     if kind in ("and", "or", "not"):
-        subs = spec.get("rules", spec) if isinstance(spec, dict) else spec
+        if isinstance(spec, dict):
+            subs = spec.get("match", spec.get("rules", spec.get("conditions")))
+        else:
+            subs = spec
+        if subs is None:
+            return None
         if not isinstance(subs, list):
             subs = [subs]
+        if kind == "not" and len(subs) != 1:
+            mod.report.warn(where, "Egern not with several conditions "
+                                   "cannot be expressed in Pipe (NOT takes "
+                                   "exactly one)", original, level="error")
+            return None
         parts = []
         for sub in subs:
             text = _egern_condition_text(mod, sub, where, original)
@@ -4269,10 +4391,37 @@ def _egern_condition_text(mod, item, where, original):
     rtype = EGERN_RULE_TYPES.get(kind)
     if rtype is None or not isinstance(spec, dict):
         return None
-    value = _egern_str(spec.get("match", ""))
-    if "," in value:
-        value = '"' + value.replace('"', '\\"') + '"'
-    return f"{rtype},{value}"
+    matches = spec.get("match")
+    if matches is None:
+        return None
+    if not isinstance(matches, list):
+        matches = [matches]
+    flags = []
+    for field, flag in (("no_resolve", "no-resolve"),
+                        ("extended_matching", "extended-matching"),
+                        ("pre_matching", "pre-matching"),
+                        ("include_children", "include-children")):
+        if spec.get(field):
+            flags.append(flag)
+    texts = []
+    for match in matches:
+        value = _egern_str(match)
+        if rtype == "PROTOCOL":
+            value = value.upper()
+            if value not in PIPE_PROTOCOLS:
+                mod.report.warn(
+                    where, f"protocol {value!r} is not a Pipe PROTOCOL "
+                           f"value ({', '.join(sorted(PIPE_PROTOCOLS))}); "
+                           "the logical rule is not converted",
+                    original, level="error")
+                return None
+        if "," in value:
+            value = '"' + value.replace('"', '\\"') + '"'
+        texts.append(",".join([rtype, value] + flags))
+    if len(texts) == 1:
+        return texts[0]
+    # Several match values in one condition: any of them (OR).
+    return "OR,(" + ",".join(f"({t})" for t in texts) + ")"
 
 
 def _egern_rules(mod, items):
@@ -4320,7 +4469,13 @@ def _egern_rules(mod, items):
                 report.drop(where, "logical rule condition not understood",
                             original)
                 continue
-            convert_rule(mod, f"{cond},{policy}", where, original=original)
+            flags = []
+            for field, flag in (("no_resolve", "no-resolve"),
+                                ("pre_matching", "pre-matching")):
+                if spec.get(field):
+                    flags.append(flag)
+            line = ",".join([cond, policy] + flags)
+            convert_rule(mod, line, where, original=original)
             continue
         rtype = EGERN_RULE_TYPES.get(kind)
         if rtype is None:
@@ -4405,6 +4560,150 @@ def _egern_url_rewrites(mod, items):
             continue
         mod.urls.append(entry)
         report.count("url_rewrites")
+
+
+def _egern_rewrites(mod, items):
+    """Top-level Egern `rewrites`: [{match, actions: [redirect/respond]}].
+
+    redirect{status, location} -> ctx.http urls (Pipe `to` replaces the
+    matched part and supports $1 capture substitution, like Egern).
+    respond{status, headers, body} -> replies, except a 302/307 whose
+    only header is Location, which is a urls redirect. Capture refs in
+    other reply headers/body cannot be expressed declaratively and are
+    dropped with a report entry. Pipe runs urls before replies, so
+    interleaved redirect/respond order is not preserved exactly; the
+    patterns in practice are disjoint and a warning says so.
+    """
+    report = mod.report
+    if not isinstance(items, list):
+        report.drop("rewrites", "not a list", repr(items)[:200])
+        return
+    kinds = set()
+    for idx, item in enumerate(items):
+        where = f"rewrites[{idx}]"
+        original = repr(item)[:300]
+        if not isinstance(item, dict):
+            report.drop(where, "rewrite is not a mapping", original)
+            continue
+        if item.get("disabled"):
+            report.warn(where, "disabled in Egern; not converted",
+                        original, level="info")
+            continue
+        match = item.get("match")
+        actions = item.get("actions")
+        if match is None or not isinstance(actions, list) or not actions:
+            report.drop(where, "rewrite needs match and actions", original)
+            continue
+        match_js = mod.template_value(_egern_str(match), where=where)
+        for aidx, action in enumerate(actions):
+            awhere = f"{where}.actions[{aidx}]"
+            if aidx > 0:
+                report.drop(awhere, "only the first action of an Egern "
+                                    "rewrite is converted; Pipe urls/"
+                                    "replies take the first match",
+                            repr(action)[:300])
+                continue
+            if not isinstance(action, dict) or len(action) != 1:
+                report.drop(awhere, "action is not a single-key mapping",
+                            repr(action)[:300])
+                continue
+            (verb, spec), = action.items()
+            verb = str(verb).lower()
+            if not isinstance(spec, dict):
+                spec = {}
+            status = spec.get("status", spec.get("status_code"))
+            try:
+                status = int(status) if status is not None else None
+            except (TypeError, ValueError):
+                status = None
+                report.warn(awhere, "non-numeric status ignored",
+                            repr(action)[:200])
+            if verb == "redirect":
+                location = spec.get("location", spec.get("to"))
+                if location is None:
+                    report.drop(awhere, "redirect without location",
+                                repr(action)[:300])
+                    continue
+                if status not in (None, 302, 307):
+                    report.drop(awhere, f"redirect status {status} is not "
+                                        "302/307; Pipe urls cannot express "
+                                        "it", repr(action)[:300])
+                    continue
+                entry = {"match": match_js,
+                         "to": mod.template_value(_egern_str(location),
+                                                  where=awhere)}
+                if status:
+                    entry["action"] = str(status)
+                mod.urls.append(entry)
+                kinds.add("urls")
+                report.count("url_rewrites")
+            elif verb in ("respond", "response", "reply"):
+                headers = spec.get("headers") or {}
+                if not isinstance(headers, dict):
+                    headers = {}
+                headers = {str(k): _egern_str(v)
+                           for k, v in headers.items()}
+                location = None
+                for k in list(headers):
+                    if k.lower() == "location":
+                        location = headers.pop(k)
+                body = spec.get("body", spec.get("data"))
+                if status in (302, 307) and location is not None and \
+                        not headers and body is None:
+                    mod.urls.append({
+                        "match": match_js,
+                        "to": mod.template_value(location, where=awhere),
+                        "action": str(status)})
+                    kinds.add("urls")
+                    report.count("url_rewrites")
+                    continue
+                if location is not None:
+                    headers["Location"] = location
+                capture = [v for v in headers.values()
+                           if re.search(r"\$\d", v)]
+                if capture or (isinstance(body, str)
+                               and re.search(r"\$\d", body)):
+                    report.drop(awhere, "respond headers/body use $n "
+                                        "capture substitution, which "
+                                        "Pipe replies do not support",
+                                repr(action)[:300])
+                    continue
+                entry = {"match": match_js}
+                if status is not None:
+                    if not 200 <= status <= 999:
+                        report.drop(awhere, f"respond status {status} is "
+                                            "outside Pipe's 200-999",
+                                    repr(action)[:300])
+                        continue
+                    entry["status"] = status
+                if headers:
+                    entry["headers"] = {
+                        k: mod.template_value(v, where=awhere)
+                        for k, v in headers.items()}
+                if isinstance(body, (dict, list)):
+                    entry["json"] = body
+                elif body is not None:
+                    entry["text"] = mod.template_value(
+                        _egern_str(body), where=awhere)
+                else:
+                    entry["text"] = ""
+                mod.replies.append(entry)
+                kinds.add("replies")
+                report.count("replies")
+            elif verb in ("reject", "block"):
+                mod.urls.append({"match": match_js, "action": "reject"})
+                kinds.add("urls")
+                report.count("url_rewrites")
+            else:
+                report.drop(awhere, f"unknown rewrite action {verb!r}",
+                            repr(action)[:300])
+    if kinds == {"urls", "replies"}:
+        report.warn("rewrites", "redirect and respond rewrites were "
+                                "converted to Pipe urls and replies; "
+                                "Pipe tries urls before replies, so "
+                                "interleaved order is not preserved "
+                                "(patterns are normally disjoint)",
+                    level="info")
 
 
 def _egern_header_rewrites(mod, items):
@@ -4614,6 +4913,22 @@ def _egern_scriptings(mod, items, module_env=None):
             env.update(spec["env"])
         if module_env:
             env.update(module_env)
+        # Egern _compat.$argument / _compat.$<global> env entries feed
+        # Surge-style scripts: the value is a template whose {{{arg}}}
+        # placeholders are substituted before the script sees $argument.
+        compat_argument = None
+        compat_globals = {}
+        for env_key in list(env):
+            if str(env_key).startswith("_compat."):
+                target = str(env_key)[len("_compat."):]
+                value = env.pop(env_key)
+                if target == "$argument":
+                    compat_argument = _egern_str(value)
+                elif re.fullmatch(r"\$[A-Za-z_]\w*", target):
+                    compat_globals[target] = value
+                else:
+                    report.warn(where, f"env key {env_key!r} is not a "
+                                       "$global; left out", original)
         env = {str(k): _egern_env_value(mod, v, where)
                for k, v in env.items()}
         for env_key in list(env):
@@ -4672,7 +4987,8 @@ def _egern_scriptings(mod, items, module_env=None):
                 timeout=timeout_value,
                 read=("bytes" if binary else "text") if requires else None,
                 body_none=not requires, max_bytes=max_bytes, env=env,
-                dialect="egern")
+                dialect="egern", compat_argument=compat_argument,
+                compat_globals=compat_globals)
             if timeout_template:
                 reg.timeout_template = timeout_template
         elif kind == "schedule":
@@ -4684,7 +5000,9 @@ def _egern_scriptings(mod, items, module_env=None):
             reg = HandlerReg(unique_reg_name(mod, name), "cron", script,
                              cron=_egern_str(cron), timeout=timeout_value,
                              env=env, dialect="egern", where=where,
-                             original=original)
+                             original=original,
+                             compat_argument=compat_argument,
+                             compat_globals=compat_globals)
             if timeout_template:
                 reg.timeout_template = timeout_template
             mod.handlers.append(reg)
@@ -4693,7 +5011,9 @@ def _egern_scriptings(mod, items, module_env=None):
             reg = HandlerReg(unique_reg_name(mod, name), "event", script,
                              event="network-changed",
                              timeout=timeout_value, env=env,
-                             dialect="egern", where=where, original=original)
+                             dialect="egern", where=where, original=original,
+                             compat_argument=compat_argument,
+                             compat_globals=compat_globals)
             if timeout_template:
                 reg.timeout_template = timeout_template
             mod.handlers.append(reg)
@@ -4701,7 +5021,9 @@ def _egern_scriptings(mod, items, module_env=None):
         else:  # generic
             reg = HandlerReg(unique_reg_name(mod, name), "run", script,
                              timeout=timeout_value, env=env,
-                             dialect="egern", where=where, original=original)
+                             dialect="egern", where=where, original=original,
+                             compat_argument=compat_argument,
+                             compat_globals=compat_globals)
             if timeout_template:
                 reg.timeout_template = timeout_template
             mod.handlers.append(reg)
@@ -4911,7 +5233,8 @@ def parse_egern(mod, text, base_dir=None):
                "manual", "icon", "open_url", "category", "tag", "version",
                "compat_arguments", "compat_arguments_schema",
                "compat_arguments_desc", "env_schema", "env", "dns",
-               "rules", "url_rewrites", "header_rewrites", "body_rewrites",
+               "rules", "rewrites", "url_rewrites", "header_rewrites",
+               "body_rewrites",
                "map_locals", "scriptings", "mitm", "http_captures",
                "widgets", "bypass_tunnel_proxy", "real_ip_domains"}
     if data.get("name"):
@@ -4945,6 +5268,8 @@ def parse_egern(mod, text, base_dir=None):
         _egern_dns(mod, data["dns"])
     if data.get("rules") is not None:
         _egern_rules(mod, data["rules"])
+    if data.get("rewrites") is not None:
+        _egern_rewrites(mod, data["rewrites"])
     if data.get("url_rewrites") is not None:
         _egern_url_rewrites(mod, data["url_rewrites"])
     if data.get("header_rewrites") is not None:
@@ -5061,10 +5386,12 @@ def finalize_scripts(mod, base_dir=None, fetch=True):
             elif script.url:
                 script.fetch_error = "--no-fetch-scripts"
         size = len(script.code.encode()) if script.code else 0
-        report.data["scripts"].append({
+        entry = {
             "name": script.name_hint, "source": label,
             "embedded": bool(script.embedded and script.code is not None),
-            "bytes": size})
+            "bytes": size}
+        report.data["scripts"].append(entry)
+        script.report_entry = entry
         if not script.embedded or script.code is None:
             report.warn("script", f"script source not embedded ({label}): "
                                   f"{script.fetch_error}; its handler "
@@ -5076,15 +5403,33 @@ def finalize_scripts(mod, base_dir=None, fetch=True):
                                   "about 500 KB of code fits — this may "
                                   "fail to compile", label, level="error")
         _scan_script(mod, script)
+        if getattr(script, "style", None):
+            script.report_entry["style"] = script.style
 
 
 def _scan_script(mod, script):
     code = script.code or ""
     label = script.url or script.name_hint
-    if "egern" in getattr(script, "dialects", set()) and \
-            not re.search(r"^\s*export\s+default\s+", code, re.M):
-        mod.report.warn("script", f"{label} has no Egern default export; "
-                                  "its handler does nothing", label,
+    # Script style: Egern ctx scripts default-export a function;
+    # Surge/Loon-style scripts use $request/$response/$done globals
+    # (common in Egern modules via _compat.$argument). The latter run
+    # through the Surge/Loon compatibility shim.
+    if re.search(r"^\s*export\s+default\s+", code, re.M):
+        script.style = "egern"
+    elif re.search(r"\$(?:done|request|response|argument|"
+                   r"persistentStore|notification|httpClient)\b", code):
+        script.style = "compat"
+        if "egern" in getattr(script, "dialects", set()):
+            mod.report.warn(
+                "script", f"{label} is a Surge-style script (no Egern "
+                          "default export); it runs through the "
+                          "compatibility shim with $request/$response/"
+                          "$done/$argument globals", label, level="info")
+    elif "egern" in getattr(script, "dialects", set()):
+        script.style = "egern"
+        mod.report.warn("script", f"{label} has no Egern default export "
+                                  "and no Surge-style globals; its "
+                                  "handler may do nothing", label,
                         level="error")
     # Hosts the script itself contacts -> connects.
     for m in re.finditer(r"https?://([A-Za-z0-9.-]+)(?::\d+)?(?:[/\"'`\s]|$)",

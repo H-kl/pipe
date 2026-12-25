@@ -213,10 +213,149 @@ def synthetic_tests(tmp):
               os.path.isfile(os.path.join(td, "x.pmod")))
 
 
+# Egern module in the style of IBL3ND's YouTube module: Surge-style
+# scripts fed through _compat.$argument, logical rules, top-level
+# rewrites, mitm includes/excludes.
+EGERN_COMPAT = """name: YT
+description: d
+compat_arguments:
+  屏蔽按钮: 'true'
+  label: ''
+compat_arguments_schema:
+  屏蔽按钮:
+    name: 屏蔽按钮
+    options: ['true', 'false']
+rules:
+  - and:
+      match:
+        - domain_suffix: {match: googlevideo.com}
+        - protocol: {match: UDP}
+      policy: REJECT
+  - or:
+      match:
+        - domain: {match: a.example.com}
+        - and:
+            match:
+              - domain_suffix: {match: b.example.com}
+              - not:
+                  match:
+                    - dest_port: {match: '443'}
+      policy: DIRECT
+rewrites:
+  - match: "(^https://x\\\\.example\\\\.com/.+?)&ctier=L(&.+)"
+    actions:
+      - redirect: {status: 302, location: "$1$2"}
+  - match: "^https://www\\\\.example\\\\.com/api/stats/ads"
+    actions:
+      - respond: {status: 404}
+  - match: "^https://www\\\\.example\\\\.com/timedtext\\\\?tlang=([^&#]+)$"
+    actions:
+      - respond: {status: 302, headers: {Location: "https://www.example.com/timedtext?subtype=Translate"}}
+scriptings:
+  - http_response:
+      name: yt.response
+      match: "^https://youtubei\\\\.googleapis\\\\.com/youtubei/v1/player"
+      script_url: compat.js
+      env:
+        _compat.$argument: '{"hide":{{{屏蔽按钮}}},"label":"{{{label}}}"}'
+      body_required: true
+      binary_body: true
+mitm:
+  hostnames:
+    includes: ['*.googlevideo.com', www.youtube.com]
+    excludes: ['redirector*.googlevideo.com']
+"""
+
+COMPAT_JS = """
+const opts = typeof $argument === "string" && !$argument.includes("{{{")
+  ? JSON.parse($argument) : {};
+$persistentStore.write(JSON.stringify(opts), "opts");
+$done({ body: JSON.stringify(opts) });
+"""
+
+
+def egern_compat_tests(tmp):
+    src_dir = os.path.join(tmp, "egern-compat")
+    os.makedirs(src_dir)
+    open(os.path.join(src_dir, "compat.js"), "w").write(COMPAT_JS)
+    pmod, report = conv.convert(EGERN_COMPAT, "egern", "yt.yaml",
+                                base_dir=src_dir, fetch_scripts=True)
+    check("egern-compat: nothing dropped, no errors",
+          not report.has_errors(),
+          repr(report.data["dropped"]) + repr(
+              [w for w in report.data["warnings"]
+               if w["level"] == "error"]))
+    check("egern-compat: logical rules converted",
+          '"AND,((DOMAIN-SUFFIX,googlevideo.com),(PROTOCOL,UDP)),REJECT"'
+          in pmod
+          and '"OR,((DOMAIN,a.example.com),'
+              '(AND,((DOMAIN-SUFFIX,b.example.com),'
+              '(NOT,((DEST-PORT,443)))))),DIRECT"' in pmod,
+          repr(rules_of(pmod)))
+    check("egern-compat: rewrites -> urls + replies",
+          report.data["converted"].get("url_rewrites") == 2
+          and report.data["converted"].get("replies") == 1
+          and '"$1$2"' in pmod and "status: 404" in pmod)
+    check("egern-compat: decrypt exclusion first",
+          report.data["decrypt_hosts"][0]
+          == "-redirector*.googlevideo.com")
+    check("egern-compat: script style detected as compat",
+          report.data["scripts"][0].get("style") == "compat",
+          repr(report.data["scripts"]))
+    check("egern-compat: $argument built from settings",
+          "String(pipe.settings.arg)" in pmod
+          and "JSON.stringify(String(pipe.settings.label" in pmod)
+    node_check("egern-compat", pmod, tmp)
+    # Runtime: run the handler with a fake Pipe API. The label setting
+    # holds quotes/backslashes; the $argument JSON must stay valid.
+    if not shutil.which("node"):
+        print("SKIP egern-compat runtime (no node)")
+        return
+    mod_path = os.path.join(tmp, "egern-compat.mjs")
+    open(mod_path, "w", encoding="utf-8").write(pmod)
+    harness = os.path.join(tmp, "harness.mjs")
+    open(harness, "w", encoding="utf-8").write("""
+import mod from %s;
+const store = new Map();
+const pipe = {
+  settings: { arg: false, label: 'a"b\\c' },
+  device: { system: "ios", language: "zh", model: "iPhone" },
+  network: { wifi: null, ipv4: null, ipv6: null, dns: [],
+             cellular: null },
+  script: { name: "yt.response", type: "response" },
+  storage: { get: (k) => store.get(k),
+             set: (k, v) => store.set(k, v),
+             delete: (k) => store.delete(k),
+             keys: () => [...store.keys()] },
+  notify: () => {},
+};
+const req = new Request(
+  "https://youtubei.googleapis.com/youtubei/v1/player");
+const res = new Response(new Uint8Array([1, 2, 3]),
+                         { status: 200 });
+const out = await mod.handlers["yt.response"].response(req, res, pipe);
+const body = JSON.parse(await out.text());
+if (body.hide !== false || body.label !== 'a"b\\c') {
+  console.error("bad argument round-trip", body);
+  process.exit(1);
+}
+if (JSON.parse(store.get("opts")).label !== 'a"b\\c') {
+  console.error("bad persistent store round-trip");
+  process.exit(1);
+}
+console.log("runtime ok");
+""" % json.dumps(mod_path))
+    r = subprocess.run(["node", harness], capture_output=True, text=True)
+    check("egern-compat: runtime $argument round-trip",
+          r.returncode == 0 and "runtime ok" in r.stdout,
+          (r.stdout + r.stderr)[:400])
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         sample_tests(tmp)
         synthetic_tests(tmp)
+        egern_compat_tests(tmp)
     print()
     if FAILURES:
         print(f"{len(FAILURES)} failure(s): {FAILURES}")
