@@ -1,7 +1,7 @@
 // @pipe-pmod 1 module
 // 红果短剧广告拦截的 Pipe 移植版，原为 Loon 插件 hgdj.lpx。
 // 原作 Tartarus2014：https://github.com/Tartarus2014/Loon-Script
-// 规则原文嵌入，不会自动更新；上游更新后重新转换即可。
+// 规则原文嵌入；上游更新由 Muse 自动重新转换并上传到 H-kl/pipe。
 /** @satisfies {PmodSubModule} */
 export default {
   meta: {
