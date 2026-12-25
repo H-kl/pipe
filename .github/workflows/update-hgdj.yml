@@ -1,0 +1,65 @@
+name: Update 红果短剧广告拦截.pmod
+
+on:
+  schedule:
+    # Daily 09:24 UTC = 17:24 Asia/Singapore
+    - cron: "24 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-hgdj
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install converter dependency
+        # Only Egern YAML input needs PyYAML; 红果 is Loon, but keep the
+        # workflow usable for any upstream format.
+        run: python3 -m pip install --quiet pyyaml
+
+      - name: Fetch upstream and convert
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://raw.githubusercontent.com/Tartarus2014/Loon-Script/refs/heads/master/Plugin/Block/hgdj.lpx" -o /tmp/upstream.lpx
+          # Convert with a placeholder version first, so a date-only
+          # version bump never counts as an upstream change.
+          # --strict: if upstream gains anything the converter cannot
+          # convert losslessly, fail instead of committing a lossy file.
+          # --ignore-system: upstream declares iOS/iPadOS; keep the
+          # module usable on Mac Pipe as before.
+          python3 .github/scripts/convert_to_pmod.py /tmp/upstream.lpx \
+            -o /tmp/new.pmod --version 0.0.0 --strict --ignore-system \
+            --report /tmp/report.json
+          cp /tmp/new.pmod /tmp/check.mjs
+          node --check /tmp/check.mjs
+          strip_version() { grep -v 'version:' "$1"; }
+          if diff <(strip_version /tmp/new.pmod) <(strip_version "红果短剧广告拦截.pmod") > /dev/null; then
+            echo "Upstream unchanged; nothing to do."
+            echo "changed=false" >> "$GITHUB_ENV"
+          else
+            VERSION="$(TZ=Asia/Singapore date +%Y.%m.%d)"
+            python3 .github/scripts/convert_to_pmod.py /tmp/upstream.lpx \
+              -o "红果短剧广告拦截.pmod" --version "$VERSION" \
+              --strict --ignore-system --report /tmp/report.json
+            cp "红果短剧广告拦截.pmod" /tmp/check.mjs
+            node --check /tmp/check.mjs
+            echo "changed=true" >> "$GITHUB_ENV"
+            echo "version=$VERSION" >> "$GITHUB_ENV"
+          fi
+
+      - name: Commit and push
+        if: env.changed == 'true'
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "红果短剧广告拦截.pmod"
+          git commit -m "Update 红果短剧广告拦截.pmod (upstream ${version})"
+          git push
