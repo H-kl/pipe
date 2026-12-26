@@ -15,5 +15,13 @@
     "args": [
       "--strict"
     ]
+  },
+  {
+    "name": "AWAvenue Ads Rule",
+    "upstream": "https://raw.githubusercontent.com/TG-Twilight/AWAvenue-Ads-Rule/main/Filters/AWAvenue-Ads-Rule-Surge-module.sgmodule",
+    "output": "AWAvenue-Ads-Rule.pmod",
+    "args": [
+      "--strict"
+    ]
   }
 ]
