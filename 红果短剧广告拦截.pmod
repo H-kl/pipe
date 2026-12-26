@@ -1,17 +1,15 @@
 // @pipe-pmod 1 module
-// 红果短剧广告拦截的 Pipe 移植版，原为 Loon 插件 hgdj.lpx。
-// 原作 Tartarus2014：https://github.com/Tartarus2014/Loon-Script
-// 规则原文嵌入；上游更新由 Muse 自动重新转换并上传到 H-kl/pipe。
+// 红果短剧广告拦截 — converted from a Loon module by convert_to_pmod.py.
+
 /** @satisfies {PmodSubModule} */
 export default {
   meta: {
     name: "红果短剧广告拦截",
-    desc: "拦截红果短剧及字节系相关广告请求，同时直连内容服务器避免加载异常。",
-    author: "Tartarus2014",
+    desc: "拦截红果短剧及字节系相关广告请求，同时直连内容服务器避免加载异常",
     category: "去广告",
     homepage: "https://github.com/Tartarus2014/Loon-Script",
     icon: "https://raw.githubusercontent.com/Tartarus2014/For-own-use/refs/heads/master/Color/HongGuoDuanJu.png",
-    version: "1.0.0",
+    version: "2026.12.26",
   },
   configure(ctx) {
     ctx.rules([
