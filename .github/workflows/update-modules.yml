@@ -1,0 +1,134 @@
+name: Update Pipe modules
+
+on:
+  schedule:
+    # Daily 09:24 UTC = 17:24 Asia/Singapore
+    - cron: "24 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-modules
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install converter dependency
+        # Only Egern YAML input needs PyYAML.
+        run: python3 -m pip install --quiet pyyaml
+
+      - name: Convert modules from modules.json
+        # Each module converts independently: a lossy/failed conversion
+        # (--strict) leaves that module's committed .pmod untouched and
+        # is reported at the end, without blocking other modules.
+        # Unchanged modules (ignoring the date version) are not
+        # rewritten, so no empty commits.
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess, sys, tempfile, urllib.request
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+
+          modules = json.load(open("modules.json", encoding="utf-8"))
+          version = datetime.now(ZoneInfo("Asia/Singapore")).strftime("%Y.%m.%d")
+          changed, failed = [], []
+
+          def strip_version(text):
+              return re.sub(r'(?m)^\s*version:.*\n', "", text)
+
+          def run(cmd):
+              print("+", " ".join(cmd), flush=True)
+              return subprocess.run(cmd, capture_output=True, text=True)
+
+          for mod in modules:
+              name, output = mod["name"], mod["output"]
+              args = mod.get("args", [])
+              print(f"::group::{name}")
+              try:
+                  with tempfile.TemporaryDirectory() as td:
+                      upstream = os.path.join(td, "upstream")
+                      req = urllib.request.Request(
+                          mod["upstream"],
+                          headers={"User-Agent": "update-modules workflow"})
+                      with urllib.request.urlopen(req, timeout=60) as resp:
+                          open(upstream, "wb").write(resp.read())
+                      # Placeholder version first: a date-only version
+                      # bump must not count as an upstream change.
+                      probe = os.path.join(td, "probe.pmod")
+                      r = run([sys.executable,
+                               ".github/scripts/convert_to_pmod.py", upstream,
+                               "-o", probe, "--version", "0.0.0",
+                               "--report", os.path.join(td, "report.json"),
+                               *args])
+                      sys.stderr.write(r.stderr)
+                      if r.returncode != 0:
+                          raise RuntimeError(
+                              f"conversion failed (exit {r.returncode})")
+                      check = os.path.join(td, "check.mjs")
+                      open(check, "w", encoding="utf-8").write(
+                          open(probe, encoding="utf-8").read())
+                      r = run(["node", "--check", check])
+                      if r.returncode != 0:
+                          raise RuntimeError("node --check failed: "
+                                             + r.stderr[:500])
+                      new_text = open(probe, encoding="utf-8").read()
+                      old_text = ""
+                      if os.path.isfile(output):
+                          old_text = open(output, encoding="utf-8").read()
+                      if strip_version(new_text) == strip_version(old_text):
+                          print(f"{name}: unchanged")
+                      else:
+                          r = run([sys.executable,
+                                   ".github/scripts/convert_to_pmod.py",
+                                   upstream, "-o", output,
+                                   "--version", version, *args])
+                          sys.stderr.write(r.stderr)
+                          if r.returncode != 0:
+                              raise RuntimeError(
+                                  f"conversion failed (exit {r.returncode})")
+                          open(check, "w", encoding="utf-8").write(
+                              open(output, encoding="utf-8").read())
+                          r = run(["node", "--check", check])
+                          if r.returncode != 0:
+                              raise RuntimeError("node --check failed: "
+                                                 + r.stderr[:500])
+                          changed.append(output)
+                          print(f"{name}: updated to {version}")
+              except Exception as exc:  # keep going with other modules
+                  failed.append(f"{name}: {exc}")
+                  print(f"::error::{name}: {exc}")
+              print("::endgroup::")
+
+          open("/tmp/changed.txt", "w", encoding="utf-8").write(
+              "\n".join(changed))
+          open("/tmp/failed.txt", "w", encoding="utf-8").write(
+              "\n".join(failed))
+          print(f"changed={changed} failed={failed}")
+          PY
+
+      - name: Commit and push changed modules
+        run: |
+          if [ ! -s /tmp/changed.txt ]; then
+            echo "No module changed; nothing to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          while IFS= read -r f; do git add -- "$f"; done < /tmp/changed.txt
+          git commit -m "Update modules (upstream $(TZ=Asia/Singapore date +%Y.%m.%d))"
+          git push
+
+      - name: Fail if any module could not convert losslessly
+        run: |
+          if [ -s /tmp/failed.txt ]; then
+            echo "These modules failed and were NOT updated:"
+            cat /tmp/failed.txt
+            exit 1
+          fi
+          echo "All modules converted cleanly."
