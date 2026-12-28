@@ -7426,10 +7426,10 @@ export default {
   meta: {
     name: "YouTube 增强",
     desc: "去除油管 广告 支持后台播放 画中画",
-    author: "gholts,Maasea",
+    author: "gholts,Maasea (iBL3ND适配Egern)",
     homepage: "https://github.com/gholts/surge/tree/main/modules",
     icon: "https://iili.io/KQ67Yxa.png",
-    version: "2026.12.26",
+    version: "2026.12.29",
   },
   settings: {
     arg: {
